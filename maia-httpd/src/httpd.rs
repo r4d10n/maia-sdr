@@ -21,6 +21,8 @@ use tower_http::{
 mod ad9361;
 mod api;
 mod ddc;
+mod fm_audio_stream;
+mod fm_modem;
 mod geolocation;
 mod iqengine;
 mod recording;
@@ -103,6 +105,18 @@ impl Server {
                     .patch(recording::patch_recording_metadata),
             )
             .route("/api/versions", get(version::get_versions))
+            .route(
+                "/api/fm_modem",
+                get(fm_modem::get_fm_modem).patch(fm_modem::patch_fm_modem),
+            )
+            .route(
+                "/api/fm_modem/channels",
+                get(fm_modem::get_channels),
+            )
+            .route(
+                "/api/fm_modem/channels/:id",
+                get(fm_modem::get_channel).patch(fm_modem::patch_channel),
+            )
             .route("/recording", get(recording::get_recording))
             .route("/version", get(version::get_version))
             // IQEngine viewer for IQ recording

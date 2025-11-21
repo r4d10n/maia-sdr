@@ -6,6 +6,7 @@
 
 use crate::{
     args::Args,
+    fm_modem::FmModem,
     fpga::{InterruptHandler, IpCore},
     httpd::{self, RecorderFinishWaiter, RecorderState},
     iio::Ad9361,
@@ -35,10 +36,25 @@ impl App {
         let (ip_core, interrupt_handler) = IpCore::take().await?;
         let ip_core = std::sync::Mutex::new(ip_core);
         let ad9361 = tokio::sync::Mutex::new(Ad9361::new().await?);
+
+        // Try to initialize FM modem (may fail if hardware not present)
+        let fm_modem = match FmModem::new().await {
+            Ok((modem, _interrupt_handler)) => {
+                tracing::info!("FM modem initialized");
+                // TODO: Run FM modem interrupt handler
+                Some(modem)
+            }
+            Err(e) => {
+                tracing::warn!("FM modem not available: {}", e);
+                None
+            }
+        };
+
         let recorder = RecorderState::new(&ad9361, &ip_core).await?;
         let state = AppState(Arc::new(State {
             ad9361,
             ip_core,
+            fm_modem: std::sync::Mutex::new(fm_modem),
             geolocation: std::sync::Mutex::new(None),
             recorder,
             spectrometer_config: Default::default(),
@@ -107,6 +123,7 @@ pub struct AppState(Arc<State>);
 struct State {
     ad9361: tokio::sync::Mutex<Ad9361>,
     ip_core: Mutex<IpCore>,
+    fm_modem: Mutex<Option<FmModem>>,
     geolocation: Mutex<Option<maia_json::Geolocation>>,
     recorder: RecorderState,
     spectrometer_config: SpectrometerConfig,
@@ -121,6 +138,11 @@ impl AppState {
     /// Gives access to the [`IpCore`] object of the application.
     pub fn ip_core(&self) -> &Mutex<IpCore> {
         &self.0.ip_core
+    }
+
+    /// Gives access to the [`FmModem`] object of the application.
+    pub fn fm_modem(&self) -> &Mutex<Option<FmModem>> {
+        &self.0.fm_modem
     }
 
     /// Gives access to the current geolocation of the device.

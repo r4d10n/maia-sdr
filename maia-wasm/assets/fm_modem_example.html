@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Maia SDR - FM Modem</title>
+    <style>
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #1e3c72 0%, #2a5298 100%);
+            color: #fff;
+            padding: 20px;
+        }
+
+        .container {
+            max-width: 1400px;
+            margin: 0 auto;
+        }
+
+        header {
+            text-align: center;
+            margin-bottom: 30px;
+        }
+
+        h1 {
+            font-size: 2.5rem;
+            margin-bottom: 10px;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        .subtitle {
+            font-size: 1.1rem;
+            opacity: 0.9;
+        }
+
+        /* Global Controls */
+        #fm_global_controls {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border-radius: 12px;
+            padding: 25px;
+            margin-bottom: 25px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .global-controls-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 20px;
+            align-items: center;
+        }
+
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .control-group label {
+            font-weight: 600;
+            font-size: 0.9rem;
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        input[type="number"],
+        input[type="range"] {
+            background: rgba(255, 255, 255, 0.2);
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 6px;
+            padding: 10px;
+            color: #fff;
+            font-size: 1rem;
+        }
+
+        input[type="number"]:focus,
+        input[type="range"]:focus {
+            outline: none;
+            border-color: #4CAF50;
+            box-shadow: 0 0 0 3px rgba(76, 175, 80, 0.2);
+        }
+
+        button {
+            background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%);
+            color: white;
+            border: none;
+            border-radius: 8px;
+            padding: 12px 24px;
+            font-size: 1rem;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.3s ease;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.2);
+        }
+
+        button:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 12px rgba(0,0,0,0.3);
+        }
+
+        button:active {
+            transform: translateY(0);
+        }
+
+        /* Status Display */
+        #fm_status_display {
+            background: rgba(0, 0, 0, 0.3);
+            border-radius: 12px;
+            padding: 20px;
+            margin-bottom: 25px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 20px;
+        }
+
+        .status-item {
+            text-align: center;
+        }
+
+        .status-label {
+            font-size: 0.85rem;
+            text-transform: uppercase;
+            opacity: 0.7;
+            margin-bottom: 5px;
+        }
+
+        .status-value {
+            font-size: 1.5rem;
+            font-weight: 700;
+            color: #4CAF50;
+        }
+
+        /* Channel Grid */
+        .channels-container {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }
+
+        .fm-channel {
+            background: rgba(255, 255, 255, 0.1);
+            backdrop-filter: blur(10px);
+            border-radius: 12px;
+            padding: 20px;
+            border: 1px solid rgba(255, 255, 255, 0.2);
+            transition: all 0.3s ease;
+        }
+
+        .fm-channel:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 10px 25px rgba(0,0,0,0.3);
+            border-color: rgba(76, 175, 80, 0.5);
+        }
+
+        .channel-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 15px;
+            padding-bottom: 10px;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .channel-number {
+            font-size: 1.3rem;
+            font-weight: 700;
+            color: #4CAF50;
+        }
+
+        .channel-status {
+            font-size: 0.8rem;
+            padding: 4px 8px;
+            background: rgba(76, 175, 80, 0.3);
+            border-radius: 4px;
+        }
+
+        .channel-controls {
+            display: flex;
+            flex-direction: column;
+            gap: 12px;
+        }
+
+        .channel-control-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .channel-control-row label {
+            flex: 0 0 80px;
+            font-size: 0.85rem;
+            font-weight: 600;
+        }
+
+        .channel-control-row input {
+            flex: 1;
+        }
+
+        .mute-control {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        input[type="checkbox"] {
+            width: 20px;
+            height: 20px;
+            cursor: pointer;
+        }
+
+        /* VU Meter */
+        .vu-meter {
+            height: 20px;
+            background: rgba(0, 0, 0, 0.3);
+            border-radius: 10px;
+            overflow: hidden;
+            margin-top: 10px;
+            position: relative;
+        }
+
+        .vu-meter-bar {
+            height: 100%;
+            background: linear-gradient(90deg, #4CAF50 0%, #FFC107 70%, #F44336 90%);
+            transition: width 0.1s ease;
+            width: 0%;
+        }
+
+        .vu-meter-peak {
+            position: absolute;
+            top: 0;
+            height: 100%;
+            width: 2px;
+            background: #fff;
+            transition: left 0.1s ease;
+        }
+
+        /* Preset Buttons */
+        .preset-buttons {
+            display: grid;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-top: 15px;
+            padding-top: 15px;
+            border-top: 1px solid rgba(255, 255, 255, 0.2);
+        }
+
+        .preset-button {
+            padding: 8px;
+            font-size: 0.85rem;
+            background: rgba(255, 255, 255, 0.1);
+        }
+
+        .preset-button:hover {
+            background: rgba(76, 175, 80, 0.3);
+        }
+
+        @media (max-width: 768px) {
+            .channels-container {
+                grid-template-columns: 1fr;
+            }
+
+            .global-controls-grid {
+                grid-template-columns: 1fr;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>📻 Maia SDR FM Modem</h1>
+            <p class="subtitle">Multi-Channel FM Broadcast Receiver</p>
+        </header>
+
+        <!-- Global Controls -->
+        <div id="fm_global_controls">
+            <div class="global-controls-grid">
+                <div class="control-group">
+                    <label for="fm_enable_rx">RX Control</label>
+                    <button id="fm_enable_rx">Enable RX</button>
+                </div>
+                <div class="control-group">
+                    <label for="fm_num_channels">Number of Channels</label>
+                    <input type="number" id="fm_num_channels" min="1" max="16" value="8">
+                </div>
+                <div class="control-group">
+                    <label for="fm_master_volume">Master Volume</label>
+                    <input type="range" id="fm_master_volume" min="0" max="1" step="0.01" value="0.8">
+                </div>
+            </div>
+        </div>
+
+        <!-- Status Display -->
+        <div id="fm_status_display">
+            <div class="status-item">
+                <div class="status-label">Audio Status</div>
+                <div class="status-value" id="fm_audio_enabled">Disabled</div>
+            </div>
+            <div class="status-item">
+                <div class="status-label">Sample Rate</div>
+                <div class="status-value" id="fm_sample_rate">N/A</div>
+            </div>
+            <div class="status-item">
+                <div class="status-label">Active Channels</div>
+                <div class="status-value" id="fm_active_channels">0 / 16</div>
+            </div>
+        </div>
+
+        <!-- FM Channels -->
+        <div class="channels-container">
+            <!-- Channels 0-15 will be generated by JavaScript -->
+        </div>
+    </div>
+
+    <script>
+        // Generate FM channel HTML
+        const channelsContainer = document.querySelector('.channels-container');
+        const presets = [88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108];
+
+        for (let i = 0; i < 16; i++) {
+            const channelDiv = document.createElement('div');
+            channelDiv.className = 'fm-channel';
+            channelDiv.id = `fm_channel_${i}`;
+
+            const defaultFreq = presets[i] || (88 + i);
+
+            channelDiv.innerHTML = `
+                <div class="channel-header">
+                    <div class="channel-number">Channel ${i + 1}</div>
+                    <div class="channel-status" id="fm_channel_${i}_status">Idle</div>
+                </div>
+                <div class="channel-controls">
+                    <div class="channel-control-row">
+                        <label>Frequency</label>
+                        <input type="number" id="fm_channel_${i}_frequency"
+                               step="0.1" min="87.5" max="108.0" value="${defaultFreq}">
+                    </div>
+                    <div class="channel-control-row">
+                        <label>Volume</label>
+                        <input type="range" id="fm_channel_${i}_volume"
+                               min="0" max="1" step="0.01" value="0.7">
+                    </div>
+                    <div class="mute-control">
+                        <input type="checkbox" id="fm_channel_${i}_mute">
+                        <label for="fm_channel_${i}_mute">Mute</label>
+                    </div>
+                    <div class="vu-meter">
+                        <div class="vu-meter-bar" id="fm_channel_${i}_vu_bar"></div>
+                        <div class="vu-meter-peak" id="fm_channel_${i}_vu_peak"></div>
+                    </div>
+                </div>
+                <div class="preset-buttons">
+                    ${presets.slice(0, 8).map((freq, idx) =>
+                        `<button class="preset-button" onclick="setChannelPreset(${i}, ${freq})">${freq}</button>`
+                    ).join('')}
+                </div>
+            `;
+
+            channelsContainer.appendChild(channelDiv);
+        }
+
+        // Helper function to set channel preset
+        function setChannelPreset(channelId, frequency) {
+            const input = document.getElementById(`fm_channel_${channelId}_frequency`);
+            if (input) {
+                input.value = frequency;
+                input.dispatchEvent(new Event('change'));
+            }
+        }
+
+        // Initialize WASM module
+        import('./pkg/maia_wasm.js').then(module => {
+            module.default().then(() => {
+                console.log('Maia WASM FM Modem initialized');
+                // FM modem UI is now active
+            }).catch(err => {
+                console.error('Failed to initialize WASM:', err);
+            });
+        }).catch(err => {
+            console.error('Failed to load WASM module:', err);
+        });
+    </script>
+</body>
+</html>

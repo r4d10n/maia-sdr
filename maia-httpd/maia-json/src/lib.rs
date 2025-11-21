@@ -626,3 +626,140 @@ pub enum ErrorAction {
     /// Ignore the error.
     Ignore,
 }
+
+/// FM Modem state JSON schema.
+///
+/// This JSON schema corresponds to GET requests on `/api/fm_modem`. It contains
+/// the current state of the FM modem.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FmModem {
+    /// RX enabled status.
+    pub rx_enabled: bool,
+    /// TX enabled status.
+    pub tx_enabled: bool,
+    /// Number of active channels (1-16).
+    pub num_channels: u8,
+    /// Channelizer configuration.
+    pub channelizer: ChannelizerConfig,
+    /// Demodulator configuration.
+    pub demod_config: FmDemodConfig,
+    /// Modulator configuration.
+    pub mod_config: FmModConfig,
+    /// Channel configurations.
+    pub channels: Vec<FmChannel>,
+}
+
+/// FM Modem PATCH JSON schema.
+///
+/// This JSON schema corresponds to PATCH requests on `/api/fm_modem`. It is used
+/// to modify the FM modem configuration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct PatchFmModem {
+    /// Enable/disable RX.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_enabled: Option<bool>,
+    /// Enable/disable TX.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_enabled: Option<bool>,
+    /// Number of channels.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_channels: Option<u8>,
+    /// Channelizer configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channelizer: Option<ChannelizerConfig>,
+    /// Demodulator configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub demod_config: Option<FmDemodConfig>,
+    /// Modulator configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_config: Option<FmModConfig>,
+}
+
+/// Channelizer configuration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct ChannelizerConfig {
+    /// Number of polyphase channels (M: 8, 16, 32, or 64).
+    pub num_polyphase_channels: u8,
+    /// Filter length per polyphase branch (L: 8-32).
+    pub filter_length: u8,
+    /// Input sample rate in Hz.
+    pub input_rate: u32,
+    /// Bypass channelizer (direct mode).
+    pub bypass: bool,
+}
+
+/// FM demodulator configuration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FmDemodConfig {
+    /// Frequency deviation in Hz (±75000 for wideband, ±5000 for narrowband).
+    pub deviation: u32,
+    /// De-emphasis mode.
+    pub deemphasis: DeemphasisMode,
+    /// Narrowband mode (3 kHz audio BW instead of 15 kHz).
+    pub narrowband: bool,
+}
+
+/// FM modulator configuration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FmModConfig {
+    /// Frequency deviation in Hz (±75000 for wideband, ±5000 for narrowband).
+    pub deviation: u32,
+    /// Pre-emphasis mode.
+    pub preemphasis: PreemphasisMode,
+}
+
+/// De-emphasis/pre-emphasis time constant.
+#[derive(Serialize, Deserialize, Debug, Copy, Clone, Eq, PartialEq, Hash)]
+pub enum DeemphasisMode {
+    /// No de-emphasis.
+    None,
+    /// 50 microseconds (Europe).
+    Us50,
+    /// 75 microseconds (North America).
+    Us75,
+}
+
+impl_str_conv!(DeemphasisMode,
+               "None" => None,
+               "50us" => Us50,
+               "75us" => Us75);
+
+/// Pre-emphasis mode (same as de-emphasis).
+pub type PreemphasisMode = DeemphasisMode;
+
+/// FM channel configuration.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FmChannel {
+    /// Channel ID (0-15).
+    pub id: u8,
+    /// Channel enabled.
+    pub enabled: bool,
+    /// Center frequency in Hz.
+    pub frequency: u64,
+    /// Channel label/name.
+    pub label: String,
+    /// Volume (0.0 to 1.0).
+    pub volume: f32,
+    /// Squelch threshold in dB.
+    pub squelch: f32,
+}
+
+/// FM channel PATCH JSON schema.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct PatchFmChannel {
+    /// Channel enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Center frequency in Hz.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency: Option<u64>,
+    /// Channel label/name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Volume (0.0 to 1.0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    /// Squelch threshold in dB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub squelch: Option<f32>,
+}
