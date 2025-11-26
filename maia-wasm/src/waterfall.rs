@@ -3,6 +3,7 @@
 //! This module contains the implementation of a WebGL2 waterfall using the
 //! render engine contained in [`crate::render`].
 
+use crate::cursor::CursorManager;
 use crate::render::{
     DrawMode, ProgramSource, RenderEngine, RenderObject, Texture, TextureMagFilter,
     TextureMinFilter, TextureParameter, TextureWrap, Uniform, UniformValue,
@@ -41,6 +42,9 @@ pub struct Waterfall {
     zoom_levels: Vec<f32>,
     waterfall_min: f32,
     waterfall_max: f32,
+    // Cursor management
+    cursor_manager: Rc<CursorManager>,
+    latest_spectrum: Vec<f32>,
 }
 
 #[derive(Default)]
@@ -51,6 +55,9 @@ struct Enables {
     frequency_labels: Rc<Cell<bool>>,
     frequency_ticks: Rc<Cell<bool>>,
     channel: Rc<Cell<bool>>,
+    cursor_a: Rc<Cell<bool>>,
+    cursor_b: Rc<Cell<bool>>,
+    hover_cursor: Rc<Cell<bool>>,
 }
 
 struct Uniforms {
@@ -68,6 +75,9 @@ struct Uniforms {
     major_ticks_end: Rc<Uniform<i32>>,
     channel_freq: Rc<Uniform<f32>>,
     channel_width: Rc<Uniform<f32>>,
+    cursor_a_freq: Rc<Uniform<f32>>,
+    cursor_b_freq: Rc<Uniform<f32>>,
+    hover_cursor_freq: Rc<Uniform<f32>>,
 }
 
 struct Textures {
@@ -85,6 +95,13 @@ struct Programs {
 struct VAOs {
     frequency_labels: Option<Rc<WebGlVertexArrayObject>>,
     frequency_ticks: Option<Rc<WebGlVertexArrayObject>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorType {
+    A,
+    B,
+    Hover,
 }
 
 impl Waterfall {
@@ -140,6 +157,8 @@ impl Waterfall {
             freq_num_idx_ticks: Rc::new(Cell::new(0)),
             waterfall_min: 35.0,
             waterfall_max: 85.0,
+            cursor_manager: Rc::new(CursorManager::new()),
+            latest_spectrum: vec![0.0; Self::TEXTURE_WIDTH],
         };
 
         w.update_canvas_size(engine);
@@ -160,10 +179,19 @@ impl Waterfall {
             w.frequency_labels_object(engine)?;
         engine.add_object(frequency_labels_object);
         engine.add_object(frequency_ticks_object);
+        let cursor_a_object = w.cursor_object(engine, CursorType::A)?;
+        engine.add_object(cursor_a_object);
+        let cursor_b_object = w.cursor_object(engine, CursorType::B)?;
+        engine.add_object(cursor_b_object);
+        let hover_cursor_object = w.cursor_object(engine, CursorType::Hover)?;
+        engine.add_object(hover_cursor_object);
 
         w.enables.waterfall.set(true);
         w.enables.frequency_labels.set(true);
         w.enables.frequency_ticks.set(true);
+        w.enables.cursor_a.set(false);
+        w.enables.cursor_b.set(false);
+        w.enables.hover_cursor.set(true);
 
         Ok(w)
     }
@@ -179,6 +207,10 @@ impl Waterfall {
         let spectrum_texture =
             &mut self.texture_map[line * Self::TEXTURE_WIDTH..(line + 1) * Self::TEXTURE_WIDTH];
         spectrum_linear.copy_to(spectrum_texture);
+
+        // Store the latest spectrum for cursor calculations
+        spectrum_linear.copy_to(&mut self.latest_spectrum);
+
         // Convert to "dB". We don't include the 10.0 factor to save us a multiplication.
         // This will later be taken into account in the shader.
         for x in spectrum_texture.iter_mut() {
@@ -504,6 +536,30 @@ impl Waterfall {
         })
     }
 
+    fn cursor_object(
+        &self,
+        engine: &mut RenderEngine,
+        cursor_type: CursorType,
+    ) -> Result<RenderObject, JsValue> {
+        let program = Self::cursor_program(engine)?;
+        let vao = self.cursor_line_vao(engine, &program)?;
+        let enabled = match cursor_type {
+            CursorType::A => Rc::clone(&self.enables.cursor_a),
+            CursorType::B => Rc::clone(&self.enables.cursor_b),
+            CursorType::Hover => Rc::clone(&self.enables.hover_cursor),
+        };
+        Ok(RenderObject {
+            enabled,
+            program,
+            vao,
+            draw_mode: DrawMode::Lines,
+            draw_num_indices: Rc::new(Cell::new(2)),
+            draw_offset_elements: Rc::new(Cell::new(0)),
+            uniforms: self.uniforms.cursor_uniforms(cursor_type),
+            textures: Box::new([]),
+        })
+    }
+
     fn waterfall_program(engine: &RenderEngine) -> Result<Rc<WebGlProgram>, JsValue> {
         let source = ProgramSource {
             vertex_shader: r#"#version 300 es
@@ -714,6 +770,29 @@ impl Waterfall {
         out vec4 color;
         void main() {
             color = vec4(0.0, 0.0, 0.0, 0.33);
+        }"#,
+        };
+
+        engine.make_program(source)
+    }
+
+    fn cursor_program(engine: &RenderEngine) -> Result<Rc<WebGlProgram>, JsValue> {
+        let source = ProgramSource {
+            vertex_shader: r#"#version 300 es
+        in vec2 aPosition;
+        uniform float uCenterFreq;
+        uniform float uZoom;
+        uniform float uCursorFreq;
+        void main() {
+            gl_Position = vec4(
+                uZoom * (uCursorFreq - uCenterFreq),
+                aPosition.y, 0.0, 1.0);
+        }"#,
+            fragment_shader: r#"#version 300 es
+        precision highp float;
+        out vec4 color;
+        void main() {
+            color = vec4(1.0, 1.0, 0.0, 0.8);
         }"#,
         };
 
@@ -1009,6 +1088,25 @@ impl Waterfall {
         Ok(vao)
     }
 
+    fn cursor_line_vao(
+        &self,
+        engine: &mut RenderEngine,
+        program: &WebGlProgram,
+    ) -> Result<Rc<WebGlVertexArrayObject>, JsValue> {
+        // Vertical line from bottom to top of display
+        let vertices: [f32; 4] = [
+            0.0, -1.0, // Bottom
+            0.0, 1.0,  // Top
+        ];
+        let indices: [u16; 2] = [0, 1];
+        let vao = engine
+            .create_vao()?
+            .create_array_buffer(program, "aPosition", 2, &vertices)?
+            .create_element_array_buffer(&indices)?
+            .build();
+        Ok(vao)
+    }
+
     /// Loads a new colormap for the waterfall.
     ///
     /// The `colormap` is given as a slice whose length is a multiple of 3 and
@@ -1124,6 +1222,49 @@ impl Waterfall {
     pub fn set_waterfall_update_rate(&mut self, rate: f32) {
         self.waterfall_rate = Some(rate);
     }
+
+    /// Gets a reference to the cursor manager.
+    pub fn get_cursor_manager(&self) -> &Rc<CursorManager> {
+        &self.cursor_manager
+    }
+
+    /// Updates cursor positions and uniforms from cursor manager.
+    pub fn update_cursors(&mut self) {
+        if let Some(cursor_a) = self.cursor_manager.get_cursor_a() {
+            self.uniforms.cursor_a_freq.set_data(cursor_a.freq_normalized);
+            self.enables.cursor_a.set(true);
+        } else {
+            self.enables.cursor_a.set(false);
+        }
+
+        if let Some(cursor_b) = self.cursor_manager.get_cursor_b() {
+            self.uniforms.cursor_b_freq.set_data(cursor_b.freq_normalized);
+            self.enables.cursor_b.set(true);
+        } else {
+            self.enables.cursor_b.set(false);
+        }
+
+        if let Some(hover) = self.cursor_manager.get_hover_cursor() {
+            self.uniforms.hover_cursor_freq.set_data(hover.freq_normalized);
+            self.enables.hover_cursor.set(true);
+        } else {
+            self.enables.hover_cursor.set(false);
+        }
+    }
+
+    /// Gets the latest spectrum data for SNR calculation.
+    pub fn get_latest_spectrum(&self) -> &[f32] {
+        &self.latest_spectrum
+    }
+
+    /// Calculates SNR between cursor A and B.
+    pub fn calculate_snr(&self) -> Option<crate::cursor::SnrMeasurement> {
+        self.cursor_manager.calculate_snr(
+            &self.latest_spectrum,
+            self.samp_rate,
+            Self::inv_actual_center_freq(self.center_freq, self.samp_rate),
+        )
+    }
 }
 
 impl Textures {
@@ -1221,6 +1362,9 @@ impl Uniforms {
             )),
             channel_freq: Rc::new(Uniform::new(String::from("uChannelFreq"), 0.0)),
             channel_width: Rc::new(Uniform::new(String::from("uChannelWidth"), 0.1)),
+            cursor_a_freq: Rc::new(Uniform::new(String::from("uCursorFreq"), 0.0)),
+            cursor_b_freq: Rc::new(Uniform::new(String::from("uCursorFreq"), 0.0)),
+            hover_cursor_freq: Rc::new(Uniform::new(String::from("uCursorFreq"), 0.0)),
         }
     }
 
@@ -1278,6 +1422,19 @@ impl Uniforms {
             Rc::clone(&self.zoom) as _,
             Rc::clone(&self.channel_freq) as _,
             Rc::clone(&self.channel_width) as _,
+        ])
+    }
+
+    fn cursor_uniforms(&self, cursor_type: CursorType) -> Box<[Rc<dyn UniformValue>]> {
+        let cursor_freq = match cursor_type {
+            CursorType::A => Rc::clone(&self.cursor_a_freq),
+            CursorType::B => Rc::clone(&self.cursor_b_freq),
+            CursorType::Hover => Rc::clone(&self.hover_cursor_freq),
+        };
+        Box::new([
+            Rc::clone(&self.center_freq) as _,
+            Rc::clone(&self.zoom) as _,
+            cursor_freq as _,
         ])
     }
 }
