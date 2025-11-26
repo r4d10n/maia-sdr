@@ -45,6 +45,7 @@ features = [
   'HtmlParagraphElement',
   'HtmlSelectElement',
   'HtmlSpanElement',
+  'KeyboardEvent',
   'Location',
   'MessageEvent',
   'Navigator',

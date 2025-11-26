@@ -17,6 +17,7 @@ use crate::websocket::WebSocketClient;
 
 pub mod array_view;
 pub mod colormap;
+pub mod cursor;
 pub mod pointer;
 pub mod render;
 pub mod ui;
