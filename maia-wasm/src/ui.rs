@@ -564,6 +564,17 @@ impl Ui {
             .call0(&JsValue::NULL)?;
         Ok(())
     }
+
+    /// Sets the DDC decimation factor.
+    pub fn set_ddc_decimation(&self, decimation: u32) -> Result<(), JsValue> {
+        self.elements.ddc_decimation.set(&decimation);
+        self.elements
+            .ddc_decimation
+            .onchange()
+            .unwrap()
+            .call0(&JsValue::NULL)?;
+        Ok(())
+    }
 }
 
 // Geolocation methods

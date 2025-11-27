@@ -1223,6 +1223,11 @@ impl Waterfall {
         self.waterfall_rate = Some(rate);
     }
 
+    /// Returns the waterfall min and max values in dB.
+    pub fn get_waterfall_minmax(&self) -> (f32, f32) {
+        (self.waterfall_min, self.waterfall_max)
+    }
+
     /// Gets a reference to the cursor manager.
     pub fn get_cursor_manager(&self) -> &Rc<CursorManager> {
         &self.cursor_manager

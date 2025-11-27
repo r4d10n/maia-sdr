@@ -1,289 +1,618 @@
-//! SNR (Signal-to-Noise Ratio) Meter Module
+//! SNR Meter with independent measurement bar and peak tracking.
 //!
-//! This module provides functionality for calculating and managing SNR measurements
-//! in the waterfall display. It handles SNR calculations for various signal scenarios
-//! and provides utilities for frequency-dependent SNR analysis.
+//! This module provides real-time SNR measurement using an independent
+//! measurement bar (decoupled from DDC settings), with manual noise floor
+//! setting and peak tracking.
 
-/// SNR Meter for calculating signal-to-noise ratio
-#[derive(Debug, Clone)]
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use web_sys::{Document, HtmlElement};
+
+/// Default bar half-width in normalized units
+/// With 61.44 MHz sample rate, this gives ~1.536 MHz bandwidth
+/// Calculation: 1.536 MHz / (61.44 MHz * 0.5) = 0.05 full width, 0.025 half-width
+const DEFAULT_BAR_HALF_WIDTH: f32 = 0.025;
+
+/// SNR measurement result.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SnrMeasurement {
+    /// Signal-to-noise ratio in dB
+    pub snr_db: f32,
+    /// Mean signal power in dB
+    pub signal_power_db: f32,
+    /// Mean noise power in dB
+    pub noise_power_db: f32,
+    /// Bandwidth in Hz
+    pub bandwidth_hz: f64,
+    /// Number of FFT bins in signal region
+    pub num_bins: usize,
+    /// Center frequency of measurement in Hz
+    pub center_freq_hz: f64,
+}
+
+/// Peak tracking state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PeakTracking {
+    /// Peak SNR value observed
+    pub peak_snr_db: f32,
+    /// Peak signal power observed
+    pub peak_signal_db: f32,
+    /// Whether peak tracking is active
+    pub enabled: bool,
+}
+
+/// Independent SNR measurement bar state.
+#[derive(Debug, Clone, Copy)]
+pub struct SnrBar {
+    /// Center frequency in normalized units [-1, 1]
+    pub center_freq: f32,
+    /// Half-width in normalized units
+    pub half_width: f32,
+    /// Whether the bar is visible/active
+    pub visible: bool,
+}
+
+impl Default for SnrBar {
+    fn default() -> Self {
+        SnrBar {
+            center_freq: 0.0,
+            half_width: DEFAULT_BAR_HALF_WIDTH,
+            visible: true,
+        }
+    }
+}
+
+impl SnrBar {
+    /// Returns the left edge frequency (normalized)
+    pub fn left_edge(&self) -> f32 {
+        self.center_freq - self.half_width
+    }
+
+    /// Returns the right edge frequency (normalized)
+    pub fn right_edge(&self) -> f32 {
+        self.center_freq + self.half_width
+    }
+
+    /// Returns the full width (normalized)
+    pub fn width(&self) -> f32 {
+        self.half_width * 2.0
+    }
+
+    /// Sets the width from a full width value
+    pub fn set_width(&mut self, width: f32) {
+        self.half_width = (width / 2.0).max(0.001);
+    }
+
+    /// Sets the left edge, keeping right edge fixed
+    pub fn set_left_edge(&mut self, left: f32) {
+        let right = self.right_edge();
+        if left < right {
+            self.half_width = (right - left) / 2.0;
+            self.center_freq = left + self.half_width;
+        }
+    }
+
+    /// Sets the right edge, keeping left edge fixed
+    pub fn set_right_edge(&mut self, right: f32) {
+        let left = self.left_edge();
+        if right > left {
+            self.half_width = (right - left) / 2.0;
+            self.center_freq = left + self.half_width;
+        }
+    }
+
+    /// Resets to default width while keeping center
+    pub fn reset_width(&mut self) {
+        self.half_width = DEFAULT_BAR_HALF_WIDTH;
+    }
+}
+
+/// SNR Meter with independent measurement bar.
 pub struct SnrMeter {
-    /// Signal power in dBm
-    pub signal_power: f32,
-    /// Noise floor in dBm
-    pub noise_floor: f32,
-    /// Bandwidth in Hz for SNR calculation
-    pub bandwidth: f32,
+    /// Independent measurement bar state
+    bar: Rc<RefCell<SnrBar>>,
+    /// Current measurement
+    current: Rc<RefCell<Option<SnrMeasurement>>>,
+    /// Peak tracking state
+    peaks: Rc<RefCell<PeakTracking>>,
+    /// Noise floor cursor Y position in normalized units [-1, 1]
+    noise_floor_cursor_y: Rc<RefCell<Option<f32>>>,
+    /// Whether the meter is enabled
+    enabled: Rc<RefCell<bool>>,
+    /// Sample rate (cached for calculations)
+    samp_rate: Rc<Cell<f64>>,
+    /// Spectrum length (cached for bin calculations)
+    spectrum_len: Rc<Cell<usize>>,
+    /// HTML overlay element references
+    overlay: Rc<RefCell<Option<SnrOverlay>>>,
+}
+
+/// HTML overlay elements for displaying SNR measurements.
+pub struct SnrOverlay {
+    container: HtmlElement,
+    snr_value: HtmlElement,
+    signal_value: HtmlElement,
+    noise_value: HtmlElement,
+    bandwidth_value: HtmlElement,
+    bins_value: HtmlElement,
+    peak_snr_value: HtmlElement,
+    peak_signal_value: HtmlElement,
+    hover_freq_value: HtmlElement,
+    hover_level_value: HtmlElement,
 }
 
 impl SnrMeter {
-    /// Creates a new SNR meter with specified parameters
-    pub fn new(signal_power: f32, noise_floor: f32, bandwidth: f32) -> Self {
+    /// Creates a new SNR meter.
+    pub fn new() -> Self {
         SnrMeter {
-            signal_power,
-            noise_floor,
-            bandwidth,
+            bar: Rc::new(RefCell::new(SnrBar::default())),
+            current: Rc::new(RefCell::new(None)),
+            peaks: Rc::new(RefCell::new(PeakTracking {
+                peak_snr_db: f32::NEG_INFINITY,
+                peak_signal_db: f32::NEG_INFINITY,
+                enabled: true,
+            })),
+            noise_floor_cursor_y: Rc::new(RefCell::new(None)),
+            enabled: Rc::new(RefCell::new(true)),
+            samp_rate: Rc::new(Cell::new(61.44e6)), // Default sample rate
+            spectrum_len: Rc::new(Cell::new(4096)),
+            overlay: Rc::new(RefCell::new(None)),
         }
     }
 
-    /// Calculates SNR in dB
-    /// SNR (dB) = Signal Power (dBm) - Noise Floor (dBm)
-    pub fn calculate_snr(&self) -> f32 {
-        self.signal_power - self.noise_floor
+    /// Initializes the HTML overlay elements.
+    pub fn init_overlay(&self, document: &Document) -> Result<(), JsValue> {
+        let container = document
+            .create_element("div")?
+            .dyn_into::<HtmlElement>()?;
+        container.set_id("snr_meter_overlay");
+        container.set_class_name("snr-meter-overlay");
+
+        // Create inner HTML with cursor info, SNR measurements, and editable fields
+        container.set_inner_html(
+            r#"
+            <div class="snr-meter-title">SNR Meter</div>
+            <div class="snr-meter-row hover">
+                <span class="snr-label">Freq:</span>
+                <span id="hover_freq_value" class="snr-value">--</span>
+                <span class="snr-unit">MHz</span>
+            </div>
+            <div class="snr-meter-row hover">
+                <span class="snr-label">Level:</span>
+                <span id="hover_level_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <div class="snr-meter-separator"></div>
+            <div class="snr-meter-row snr-highlight">
+                <span class="snr-label">SNR:</span>
+                <span id="snr_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <div class="snr-meter-row">
+                <span class="snr-label">Signal:</span>
+                <span id="signal_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <div class="snr-meter-row">
+                <span class="snr-label">Noise:</span>
+                <span id="noise_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <div class="snr-meter-row">
+                <span class="snr-label">BW:</span>
+                <span id="bandwidth_value" class="snr-value">--</span>
+                <span class="snr-unit">kHz</span>
+            </div>
+            <div class="snr-meter-row">
+                <span class="snr-label">Bins:</span>
+                <span id="bins_value" class="snr-value">--</span>
+                <span class="snr-unit"></span>
+            </div>
+            <div class="snr-meter-separator"></div>
+            <div class="snr-meter-row peak">
+                <span class="snr-label">Peak SNR:</span>
+                <span id="peak_snr_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <div class="snr-meter-row peak">
+                <span class="snr-label">Peak Sig:</span>
+                <span id="peak_signal_value" class="snr-value">--</span>
+                <span class="snr-unit">dB</span>
+            </div>
+            <button id="snr_reset_btn" class="snr-reset-btn">Reset Peaks</button>
+            <div class="snr-meter-hint">N: noise floor | M: toggle | R: reset</div>
+            "#,
+        );
+
+        document
+            .body()
+            .ok_or("No body element")?
+            .append_child(&container)?;
+
+        let snr_value = document
+            .get_element_by_id("snr_value")
+            .ok_or("snr_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let signal_value = document
+            .get_element_by_id("signal_value")
+            .ok_or("signal_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let noise_value = document
+            .get_element_by_id("noise_value")
+            .ok_or("noise_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let bandwidth_value = document
+            .get_element_by_id("bandwidth_value")
+            .ok_or("bandwidth_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let bins_value = document
+            .get_element_by_id("bins_value")
+            .ok_or("bins_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let peak_snr_value = document
+            .get_element_by_id("peak_snr_value")
+            .ok_or("peak_snr_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let peak_signal_value = document
+            .get_element_by_id("peak_signal_value")
+            .ok_or("peak_signal_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let hover_freq_value = document
+            .get_element_by_id("hover_freq_value")
+            .ok_or("hover_freq_value not found")?
+            .dyn_into::<HtmlElement>()?;
+        let hover_level_value = document
+            .get_element_by_id("hover_level_value")
+            .ok_or("hover_level_value not found")?
+            .dyn_into::<HtmlElement>()?;
+
+        *self.overlay.borrow_mut() = Some(SnrOverlay {
+            container,
+            snr_value,
+            signal_value,
+            noise_value,
+            bandwidth_value,
+            bins_value,
+            peak_snr_value,
+            peak_signal_value,
+            hover_freq_value,
+            hover_level_value,
+        });
+
+        self.setup_callbacks(document)?;
+        Ok(())
     }
 
-    /// Calculates SNR with noise figure compensation
-    /// SNR (dB) = Signal Power (dBm) - Noise Floor (dBm) - Noise Figure (dB)
-    pub fn calculate_snr_with_noise_figure(&self, noise_figure: f32) -> f32 {
-        self.calculate_snr() - noise_figure
-    }
-
-    /// Updates signal power and recalculates SNR
-    pub fn set_signal_power(&mut self, signal_power: f32) -> f32 {
-        self.signal_power = signal_power;
-        self.calculate_snr()
-    }
-
-    /// Updates noise floor and recalculates SNR
-    pub fn set_noise_floor(&mut self, noise_floor: f32) -> f32 {
-        self.noise_floor = noise_floor;
-        self.calculate_snr()
-    }
-
-    /// Calculates minimum detectable signal based on noise floor and sensitivity
-    /// MDS = Noise Floor + Noise Figure + Required SNR
-    pub fn calculate_mds(&self, noise_figure: f32, required_snr: f32) -> f32 {
-        self.noise_floor + noise_figure + required_snr
-    }
-
-    /// Estimates signal quality (0.0 to 1.0)
-    /// Based on SNR value and a reference threshold
-    pub fn estimate_signal_quality(&self, reference_snr: f32) -> f32 {
-        let snr = self.calculate_snr();
-        // Clamp quality to 0.0-1.0 range
-        ((snr - (reference_snr - 20.0)) / 40.0).clamp(0.0, 1.0)
-    }
-
-    /// Detects if a signal is present above noise floor
-    /// Uses threshold: signal_power > noise_floor + threshold_offset
-    pub fn detect_signal(&self, threshold_offset: f32) -> bool {
-        self.signal_power > self.noise_floor + threshold_offset
-    }
-}
-
-/// Frequency-dependent SNR calculator
-#[derive(Debug, Clone)]
-pub struct FrequencySnrCalculator {
-    /// Reference frequency in Hz
-    pub reference_frequency: f64,
-    /// Reference SNR in dB
-    pub reference_snr: f32,
-    /// SNR variation with frequency (dB per MHz)
-    pub frequency_sensitivity: f32,
-}
-
-impl FrequencySnrCalculator {
-    /// Creates a new frequency-dependent SNR calculator
-    pub fn new(reference_frequency: f64, reference_snr: f32, frequency_sensitivity: f32) -> Self {
-        FrequencySnrCalculator {
-            reference_frequency,
-            reference_snr,
-            frequency_sensitivity,
+    /// Sets up button callbacks.
+    fn setup_callbacks(&self, document: &Document) -> Result<(), JsValue> {
+        // Reset button - resets peaks only (bar width tied to DDC)
+        if let Some(reset_btn) = document.get_element_by_id("snr_reset_btn") {
+            let peaks = Rc::clone(&self.peaks);
+            let overlay = Rc::clone(&self.overlay);
+            let closure = Closure::wrap(Box::new(move || {
+                // Reset peaks
+                {
+                    let mut p = peaks.borrow_mut();
+                    p.peak_snr_db = f32::NEG_INFINITY;
+                    p.peak_signal_db = f32::NEG_INFINITY;
+                }
+                // Update display
+                if let Some(ref o) = *overlay.borrow() {
+                    let _ = o.peak_snr_value.set_inner_html("--");
+                    let _ = o.peak_signal_value.set_inner_html("--");
+                }
+            }) as Box<dyn Fn()>);
+            reset_btn
+                .dyn_ref::<HtmlElement>()
+                .unwrap()
+                .set_onclick(Some(closure.as_ref().unchecked_ref()));
+            closure.forget();
         }
+
+        Ok(())
     }
 
-    /// Calculates SNR at a specific frequency
-    /// Accounts for frequency-dependent variations
-    pub fn calculate_snr_at_frequency(&self, frequency: f64) -> f32 {
-        let freq_offset_mhz = (frequency - self.reference_frequency) / 1e6;
-        self.reference_snr + (freq_offset_mhz as f32 * self.frequency_sensitivity)
+    /// Returns a reference to the measurement bar.
+    pub fn get_bar(&self) -> Rc<RefCell<SnrBar>> {
+        Rc::clone(&self.bar)
     }
 
-    /// Calculates the best SNR within a frequency range
-    pub fn find_best_snr_in_range(&self, start_freq: f64, end_freq: f64, step: f64) -> (f64, f32) {
-        let mut best_snr = f32::NEG_INFINITY;
-        let mut best_freq = start_freq;
+    /// Gets the bar state (for rendering).
+    pub fn get_bar_state(&self) -> SnrBar {
+        *self.bar.borrow()
+    }
 
-        let mut current_freq = start_freq;
-        while current_freq <= end_freq {
-            let snr = self.calculate_snr_at_frequency(current_freq);
-            if snr > best_snr {
-                best_snr = snr;
-                best_freq = current_freq;
+    /// Sets the bar center position.
+    pub fn set_bar_center(&self, freq_normalized: f32) {
+        self.bar.borrow_mut().center_freq = freq_normalized.clamp(-1.0, 1.0);
+    }
+
+    /// Sets the bar left edge (for resize).
+    pub fn set_bar_left_edge(&self, freq_normalized: f32) {
+        self.bar.borrow_mut().set_left_edge(freq_normalized);
+    }
+
+    /// Sets the bar right edge (for resize).
+    pub fn set_bar_right_edge(&self, freq_normalized: f32) {
+        self.bar.borrow_mut().set_right_edge(freq_normalized);
+    }
+
+    /// Checks if a frequency is near the left edge (for cursor change).
+    pub fn is_near_left_edge(&self, freq_normalized: f32, threshold: f32) -> bool {
+        let bar = self.bar.borrow();
+        (freq_normalized - bar.left_edge()).abs() <= threshold
+    }
+
+    /// Checks if a frequency is near the right edge (for cursor change).
+    pub fn is_near_right_edge(&self, freq_normalized: f32, threshold: f32) -> bool {
+        let bar = self.bar.borrow();
+        (freq_normalized - bar.right_edge()).abs() <= threshold
+    }
+
+    /// Checks if a frequency is inside the bar.
+    pub fn is_inside_bar(&self, freq_normalized: f32) -> bool {
+        let bar = self.bar.borrow();
+        freq_normalized >= bar.left_edge() && freq_normalized <= bar.right_edge()
+    }
+
+    /// Updates the SNR measurement using the DDC bar position with fixed measurement bandwidth.
+    ///
+    /// The measurement uses the DDC bar's center position but with a fixed bandwidth
+    /// (1.536 MHz default) independent of DDC decimation settings.
+    pub fn update_from_ddc(
+        &self,
+        spectrum: &[f32],
+        ddc_freq_normalized: f32,
+        _ddc_width_normalized: f32, // Ignored - we use fixed bandwidth
+        samp_rate: f64,
+        center_freq_hz: f64,
+        waterfall_min: f32,
+        waterfall_max: f32,
+    ) {
+        if !*self.enabled.borrow() {
+            return;
+        }
+
+        // Cache values
+        self.samp_rate.set(samp_rate);
+        self.spectrum_len.set(spectrum.len());
+
+        // Use DDC bar position but with FIXED bandwidth (independent of decimation)
+        // half_width = 0.025 normalized corresponds to ~1.536 MHz at 61.44 MHz sample rate
+        let half_width = DEFAULT_BAR_HALF_WIDTH;
+        let left_edge = ddc_freq_normalized - half_width;
+        let right_edge = ddc_freq_normalized + half_width;
+
+        let bin_start = self.freq_to_bin(left_edge, spectrum.len());
+        let bin_end = self.freq_to_bin(right_edge, spectrum.len());
+
+        if bin_start >= bin_end || bin_end > spectrum.len() {
+            return;
+        }
+
+        // Calculate signal power
+        let signal_region = &spectrum[bin_start..bin_end];
+        let signal_power_linear = self.mean_power(signal_region);
+        let signal_power_db = if signal_power_linear > 0.0 {
+            10.0 * signal_power_linear.log10()
+        } else {
+            -100.0
+        };
+
+        // Calculate noise power
+        let noise_power_db = if let Some(cursor_y) = *self.noise_floor_cursor_y.borrow() {
+            // Manual noise floor from cursor Y position
+            let normalized = (cursor_y + 1.0) * 0.5;
+            waterfall_min + normalized * (waterfall_max - waterfall_min)
+        } else {
+            // Auto noise floor from adjacent spectrum
+            self.calculate_auto_noise_power(spectrum, bin_start, bin_end)
+        };
+
+        let snr_db = signal_power_db - noise_power_db;
+        let bandwidth_hz = (half_width * 2.0) as f64 * 0.5 * samp_rate;
+        let bar_center_hz = center_freq_hz + (ddc_freq_normalized as f64 * 0.5 * samp_rate);
+
+        let measurement = SnrMeasurement {
+            snr_db,
+            signal_power_db,
+            noise_power_db,
+            bandwidth_hz,
+            num_bins: bin_end - bin_start,
+            center_freq_hz: bar_center_hz,
+        };
+
+        *self.current.borrow_mut() = Some(measurement);
+
+        // Update peaks
+        {
+            let mut peaks = self.peaks.borrow_mut();
+            if peaks.enabled {
+                if snr_db > peaks.peak_snr_db && snr_db.is_finite() {
+                    peaks.peak_snr_db = snr_db;
+                }
+                if signal_power_db > peaks.peak_signal_db && signal_power_db.is_finite() {
+                    peaks.peak_signal_db = signal_power_db;
+                }
             }
-            current_freq += step;
         }
 
-        (best_freq, best_snr)
+        self.update_overlay_display();
     }
 
-    /// Estimates noise floor based on reference SNR and signal power
-    pub fn estimate_noise_floor(&self, signal_power: f32, frequency: f64) -> f32 {
-        let snr = self.calculate_snr_at_frequency(frequency);
-        signal_power - snr
+    /// Sets the noise floor cursor Y position.
+    pub fn set_noise_floor_cursor(&self, y_normalized: Option<f32>) {
+        *self.noise_floor_cursor_y.borrow_mut() = y_normalized;
+    }
+
+    /// Gets the noise floor cursor Y position.
+    pub fn get_noise_floor_cursor(&self) -> Option<f32> {
+        *self.noise_floor_cursor_y.borrow()
+    }
+
+    /// Resets peak tracking values.
+    pub fn reset_peaks(&self) {
+        {
+            let mut peaks = self.peaks.borrow_mut();
+            peaks.peak_snr_db = f32::NEG_INFINITY;
+            peaks.peak_signal_db = f32::NEG_INFINITY;
+        }
+        self.update_overlay_display();
+    }
+
+    /// Returns the current measurement.
+    pub fn get_current(&self) -> Option<SnrMeasurement> {
+        *self.current.borrow()
+    }
+
+    /// Returns peak tracking state.
+    pub fn get_peaks(&self) -> PeakTracking {
+        *self.peaks.borrow()
+    }
+
+    /// Sets whether the meter is enabled.
+    pub fn set_enabled(&self, enabled: bool) {
+        *self.enabled.borrow_mut() = enabled;
+        self.bar.borrow_mut().visible = enabled;
+        if let Some(ref overlay) = *self.overlay.borrow() {
+            let _ = overlay
+                .container
+                .style()
+                .set_property("display", if enabled { "block" } else { "none" });
+        }
+    }
+
+    /// Returns whether the meter is enabled.
+    pub fn is_enabled(&self) -> bool {
+        *self.enabled.borrow()
+    }
+
+    /// Updates the hover display with current mouse position frequency and level.
+    pub fn update_hover_display(&self, freq_hz: f64, level_db: f32) {
+        if let Some(ref overlay) = *self.overlay.borrow() {
+            // Display frequency in MHz
+            let freq_mhz = freq_hz / 1e6;
+            let _ = overlay.hover_freq_value.set_inner_html(&format!("{:.6}", freq_mhz));
+            let _ = overlay.hover_level_value.set_inner_html(&format!("{:.1}", level_db));
+        }
+    }
+
+    /// Clears the hover display (when mouse leaves waterfall).
+    pub fn clear_hover_display(&self) {
+        if let Some(ref overlay) = *self.overlay.borrow() {
+            let _ = overlay.hover_freq_value.set_inner_html("--");
+            let _ = overlay.hover_level_value.set_inner_html("--");
+        }
+    }
+
+    fn freq_to_bin(&self, freq_normalized: f32, spectrum_len: usize) -> usize {
+        let normalized = (freq_normalized + 1.0) * 0.5;
+        let bin = (normalized * spectrum_len as f32) as usize;
+        bin.min(spectrum_len.saturating_sub(1))
+    }
+
+    fn mean_power(&self, data: &[f32]) -> f32 {
+        if data.is_empty() {
+            return 0.0;
+        }
+        data.iter().sum::<f32>() / data.len() as f32
+    }
+
+    fn calculate_auto_noise_power(
+        &self,
+        spectrum: &[f32],
+        signal_start: usize,
+        signal_end: usize,
+    ) -> f32 {
+        let noise_margin = 10;
+        let mut noise_samples = Vec::new();
+
+        if signal_start > noise_margin {
+            let noise_start = signal_start.saturating_sub(100).max(0);
+            let noise_end = signal_start.saturating_sub(noise_margin);
+            if noise_end > noise_start {
+                noise_samples.extend_from_slice(&spectrum[noise_start..noise_end]);
+            }
+        }
+
+        if signal_end + noise_margin < spectrum.len() {
+            let noise_start = signal_end + noise_margin;
+            let noise_end = (signal_end + 100).min(spectrum.len());
+            if noise_end > noise_start {
+                noise_samples.extend_from_slice(&spectrum[noise_start..noise_end]);
+            }
+        }
+
+        if noise_samples.is_empty() {
+            noise_samples.extend_from_slice(&spectrum[0..signal_start.min(spectrum.len())]);
+            noise_samples
+                .extend_from_slice(&spectrum[signal_end.min(spectrum.len())..spectrum.len()]);
+        }
+
+        let noise_power_linear = self.mean_power(&noise_samples);
+        if noise_power_linear > 0.0 {
+            10.0 * noise_power_linear.log10()
+        } else {
+            -100.0
+        }
+    }
+
+    fn update_overlay_display(&self) {
+        if let Some(ref overlay) = *self.overlay.borrow() {
+            if let Some(m) = *self.current.borrow() {
+                let _ = overlay.snr_value.set_inner_html(&format!("{:.1}", m.snr_db));
+                let _ = overlay
+                    .signal_value
+                    .set_inner_html(&format!("{:.1}", m.signal_power_db));
+                let _ = overlay
+                    .noise_value
+                    .set_inner_html(&format!("{:.1}", m.noise_power_db));
+                let _ = overlay
+                    .bandwidth_value
+                    .set_inner_html(&format!("{:.1}", m.bandwidth_hz * 1e-3));
+                let _ = overlay
+                    .bins_value
+                    .set_inner_html(&format!("{}", m.num_bins));
+            }
+
+            let peaks = self.peaks.borrow();
+            if peaks.peak_snr_db > f32::NEG_INFINITY {
+                let _ = overlay
+                    .peak_snr_value
+                    .set_inner_html(&format!("{:.1}", peaks.peak_snr_db));
+            } else {
+                let _ = overlay.peak_snr_value.set_inner_html("--");
+            }
+            if peaks.peak_signal_db > f32::NEG_INFINITY {
+                let _ = overlay
+                    .peak_signal_value
+                    .set_inner_html(&format!("{:.1}", peaks.peak_signal_db));
+            } else {
+                let _ = overlay.peak_signal_value.set_inner_html("--");
+            }
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_snr_meter_creation() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        assert_eq!(snr_meter.signal_power, -20.0);
-        assert_eq!(snr_meter.noise_floor, -100.0);
-        assert_eq!(snr_meter.bandwidth, 1e6);
+impl Default for SnrMeter {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    #[test]
-    fn test_basic_snr_calculation() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let snr = snr_meter.calculate_snr();
-        assert_eq!(snr, 80.0);
-    }
-
-    #[test]
-    fn test_snr_with_noise_figure() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let snr = snr_meter.calculate_snr_with_noise_figure(5.0);
-        assert_eq!(snr, 75.0);
-    }
-
-    #[test]
-    fn test_weak_signal_snr() {
-        let snr_meter = SnrMeter::new(-95.0, -100.0, 1e6);
-        let snr = snr_meter.calculate_snr();
-        assert_eq!(snr, 5.0);
-    }
-
-    #[test]
-    fn test_strong_signal_snr() {
-        let snr_meter = SnrMeter::new(10.0, -100.0, 1e6);
-        let snr = snr_meter.calculate_snr();
-        assert_eq!(snr, 110.0);
-    }
-
-    #[test]
-    fn test_set_signal_power() {
-        let mut snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let new_snr = snr_meter.set_signal_power(-10.0);
-        assert_eq!(new_snr, 90.0);
-        assert_eq!(snr_meter.signal_power, -10.0);
-    }
-
-    #[test]
-    fn test_set_noise_floor() {
-        let mut snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let new_snr = snr_meter.set_noise_floor(-110.0);
-        assert_eq!(new_snr, 90.0);
-        assert_eq!(snr_meter.noise_floor, -110.0);
-    }
-
-    #[test]
-    fn test_mds_calculation() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let mds = snr_meter.calculate_mds(5.0, 10.0);
-        // MDS = -100 + 5 + 10 = -85
-        assert_eq!(mds, -85.0);
-    }
-
-    #[test]
-    fn test_signal_quality_excellent() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        // SNR = 80, reference = 30, quality = (80 - 10) / 40 = 1.75, clamped to 1.0
-        let quality = snr_meter.estimate_signal_quality(30.0);
-        assert_eq!(quality, 1.0);
-    }
-
-    #[test]
-    fn test_signal_quality_poor() {
-        let snr_meter = SnrMeter::new(-90.0, -100.0, 1e6);
-        // SNR = 10, reference = 30, quality = (10 - 10) / 40 = 0.0
-        let quality = snr_meter.estimate_signal_quality(30.0);
-        assert!(quality >= 0.0 && quality <= 0.5);
-    }
-
-    #[test]
-    fn test_signal_detection_above_threshold() {
-        let snr_meter = SnrMeter::new(-20.0, -100.0, 1e6);
-        let detected = snr_meter.detect_signal(3.0);
-        // Signal power (-20) > noise floor (-100) + 3 = -97
-        assert!(detected);
-    }
-
-    #[test]
-    fn test_signal_detection_below_threshold() {
-        let snr_meter = SnrMeter::new(-105.0, -100.0, 1e6);
-        let detected = snr_meter.detect_signal(3.0);
-        // Signal power (-105) < noise floor (-100) + 3 = -97
-        assert!(!detected);
-    }
-
-    #[test]
-    fn test_frequency_snr_calculator_creation() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        assert_eq!(calc.reference_frequency, 2.4e9);
-        assert_eq!(calc.reference_snr, 30.0);
-        assert_eq!(calc.frequency_sensitivity, 0.1);
-    }
-
-    #[test]
-    fn test_snr_at_reference_frequency() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        let snr = calc.calculate_snr_at_frequency(2.4e9);
-        assert_eq!(snr, 30.0);
-    }
-
-    #[test]
-    fn test_snr_at_offset_frequency() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        // At 2.4e9 + 10MHz: SNR = 30 + (10 * 0.1) = 31.0
-        let snr = calc.calculate_snr_at_frequency(2.4e9 + 10e6);
-        assert_eq!(snr, 31.0);
-    }
-
-    #[test]
-    fn test_snr_at_negative_offset_frequency() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        // At 2.4e9 - 20MHz: SNR = 30 + (-20 * 0.1) = 28.0
-        let snr = calc.calculate_snr_at_frequency(2.4e9 - 20e6);
-        assert_eq!(snr, 28.0);
-    }
-
-    #[test]
-    fn test_find_best_snr_in_range() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, -0.1); // Decreasing SNR
-        let (freq, snr) = calc.find_best_snr_in_range(2.4e9 - 100e6, 2.4e9 + 100e6, 10e6);
-        // Best SNR should be at reference frequency (2.4e9)
-        assert_eq!(freq, 2.4e9);
-        assert_eq!(snr, 30.0);
-    }
-
-    #[test]
-    fn test_find_best_snr_positive_slope() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1); // Increasing SNR
-        let (freq, snr) = calc.find_best_snr_in_range(2.4e9, 2.4e9 + 100e6, 10e6);
-        // Best SNR should be at highest frequency in range
-        assert_eq!(freq, 2.4e9 + 100e6);
-        assert!(snr >= 30.0);
-    }
-
-    #[test]
-    fn test_estimate_noise_floor() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        let signal_power = -20.0;
-        let noise_floor = calc.estimate_noise_floor(signal_power, 2.4e9);
-        // SNR = Signal - NoiseFloor => NoiseFloor = Signal - SNR
-        // NoiseFloor = -20 - 30 = -50
-        assert_eq!(noise_floor, -50.0);
-    }
-
-    #[test]
-    fn test_estimate_noise_floor_with_offset() {
-        let calc = FrequencySnrCalculator::new(2.4e9, 30.0, 0.1);
-        let signal_power = -20.0;
-        // At 2.4e9 + 10MHz: SNR = 31.0
-        let noise_floor = calc.estimate_noise_floor(signal_power, 2.4e9 + 10e6);
-        assert_eq!(noise_floor, -51.0);
+impl Clone for SnrMeter {
+    fn clone(&self) -> Self {
+        SnrMeter {
+            bar: Rc::clone(&self.bar),
+            current: Rc::clone(&self.current),
+            peaks: Rc::clone(&self.peaks),
+            noise_floor_cursor_y: Rc::clone(&self.noise_floor_cursor_y),
+            enabled: Rc::clone(&self.enabled),
+            samp_rate: Rc::clone(&self.samp_rate),
+            spectrum_len: Rc::clone(&self.spectrum_len),
+            overlay: Rc::clone(&self.overlay),
+        }
     }
 }

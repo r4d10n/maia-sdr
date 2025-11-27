@@ -20,6 +20,7 @@ pub mod colormap;
 pub mod cursor;
 pub mod pointer;
 pub mod render;
+pub mod snr_meter;
 pub mod ui;
 pub mod version;
 pub mod waterfall;
@@ -64,7 +65,7 @@ pub fn maia_wasm_start() -> Result<(), JsValue> {
     )?;
     waterfall_interaction.set_ui(ui);
 
-    setup_render_loop(render_engine, waterfall);
+    setup_render_loop_with_snr(render_engine, waterfall, waterfall_interaction);
 
     Ok(())
 }
@@ -139,6 +140,38 @@ pub fn setup_render_loop(
             web_sys::console::error_1(&e);
             return;
         }
+        // Schedule ourselves for another requestAnimationFrame callback.
+        request_animation_frame(f.borrow().as_ref().unwrap());
+    }));
+    // Initial requestAnimationFrame callback.
+    request_animation_frame(g.borrow().as_ref().unwrap());
+}
+
+/// Sets up a render loop for the waterfall with SNR meter updates.
+///
+/// Similar to [`setup_render_loop`] but also updates the SNR meter each frame.
+pub fn setup_render_loop_with_snr(
+    render_engine: Rc<RefCell<RenderEngine>>,
+    waterfall: Rc<RefCell<Waterfall>>,
+    waterfall_interaction: WaterfallInteraction,
+) {
+    let f = Rc::new(RefCell::new(None));
+    let g = f.clone();
+    *g.borrow_mut() = Some(Closure::new(move |dt| {
+        let mut render_engine = render_engine.borrow_mut();
+        if let Err(e) = waterfall
+            .borrow_mut()
+            .prepare_render(&mut render_engine, dt)
+        {
+            web_sys::console::error_1(&e);
+            return;
+        }
+        if let Err(e) = render_engine.render() {
+            web_sys::console::error_1(&e);
+            return;
+        }
+        // Update SNR meter with latest spectrum data
+        waterfall_interaction.update_snr_meter();
         // Schedule ourselves for another requestAnimationFrame callback.
         request_animation_frame(f.borrow().as_ref().unwrap());
     }));

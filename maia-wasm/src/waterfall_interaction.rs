@@ -6,13 +6,14 @@
 use crate::cursor::CursorManager;
 use crate::pointer::{PointerGesture, PointerTracker};
 use crate::render::RenderEngine;
+use crate::snr_meter::SnrMeter;
 use crate::ui::Ui;
 use crate::waterfall::Waterfall;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
-use web_sys::{HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent, Window};
+use web_sys::{Document, HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent, Window};
 
 /// Waterfall interaction controller.
 ///
@@ -26,6 +27,8 @@ use web_sys::{HtmlCanvasElement, KeyboardEvent, PointerEvent, WheelEvent, Window
 #[derive(Clone)]
 pub struct WaterfallInteraction {
     window: Rc<Window>,
+    #[allow(dead_code)]
+    document: Rc<Document>,
     canvas: Rc<HtmlCanvasElement>,
     render_engine: Rc<RefCell<RenderEngine>>,
     waterfall: Rc<RefCell<Waterfall>>,
@@ -34,6 +37,8 @@ pub struct WaterfallInteraction {
     center_freq_overflow: Rc<RefCell<f32>>,
     drag_series: Rc<Cell<Option<Drag>>>,
     cursor_mode: Rc<Cell<CursorMode>>,
+    snr_meter: SnrMeter,
+    noise_floor_mode: Rc<Cell<bool>>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -71,8 +76,15 @@ impl WaterfallInteraction {
         // some of the methods below.
         canvas.style().set_property("cursor", "crosshair")?;
 
+        let document = Rc::new(window.document().ok_or("unable to get document")?);
+
+        // Initialize SNR meter with overlay
+        let snr_meter = SnrMeter::new();
+        snr_meter.init_overlay(&document)?;
+
         let interaction = WaterfallInteraction {
             window,
+            document,
             canvas,
             render_engine,
             waterfall,
@@ -81,6 +93,8 @@ impl WaterfallInteraction {
             center_freq_overflow: Rc::new(RefCell::new(0.0)),
             drag_series: Rc::new(Cell::new(None)),
             cursor_mode: Rc::new(Cell::new(CursorMode::None)),
+            snr_meter,
+            noise_floor_mode: Rc::new(Cell::new(false)),
         };
         interaction.set_callbacks();
         Ok(interaction)
@@ -203,6 +217,13 @@ impl WaterfallInteraction {
     fn onpointerdown(&self) -> Closure<dyn Fn(PointerEvent)> {
         let interaction = self.clone();
         Closure::new(move |event: PointerEvent| {
+            // Check if we're in noise floor placement mode
+            if interaction.noise_floor_mode.get() {
+                interaction.place_noise_floor(&event);
+                interaction.noise_floor_mode.set(false);
+                return;
+            }
+
             // Check if we're in cursor placement mode
             let cursor_mode = interaction.cursor_mode.get();
             if cursor_mode != CursorMode::None {
@@ -210,6 +231,42 @@ impl WaterfallInteraction {
                 interaction.cursor_mode.set(CursorMode::None);
                 return;
             }
+
+            // Check for click-to-position DDC bar
+            // If click is outside DDC channel area, move the channel center there
+            let x = event.client_x() - interaction.canvas.get_bounding_client_rect().x().round() as i32;
+            let render_engine = interaction.render_engine.borrow();
+            let waterfall = interaction.waterfall.borrow();
+            let center_freq = waterfall.get_center_frequency();
+            let zoom = waterfall.get_zoom();
+
+            // Calculate clicked frequency in normalized units
+            let units_per_px = Self::units_per_px(&render_engine, &waterfall);
+            let freq_normalized = center_freq + x as f32 * units_per_px - 1.0 / zoom;
+
+            // Check if click is outside DDC channel (click-to-position)
+            if waterfall.is_channel_visible() {
+                let chan_freq = waterfall.get_channel_frequency_uniform();
+                let chan_width = waterfall.get_channel_width_uniform();
+
+                // If click is outside the channel bar, move channel center to clicked position
+                if (freq_normalized - chan_freq).abs() > chan_width {
+                    let (_, samp_rate) = waterfall.get_freq_samprate();
+                    let new_freq_hz = freq_normalized as f64 * 0.5 * samp_rate;
+                    let new_freq_hz = new_freq_hz.clamp(-0.5 * samp_rate, 0.5 * samp_rate);
+                    drop(render_engine);
+                    drop(waterfall);
+
+                    // Update waterfall and UI
+                    interaction.waterfall.borrow_mut().set_channel_frequency(new_freq_hz);
+                    if let Some(ref ui) = *interaction.ui.borrow() {
+                        let _ = ui.set_ddc_frequency(new_freq_hz);
+                    }
+                    return;
+                }
+            }
+            drop(render_engine);
+            drop(waterfall);
 
             interaction.canvas.style().set_property("cursor", "col-resize").unwrap();
             interaction.pointer_tracker.borrow_mut().on_pointer_down(event);
@@ -262,6 +319,7 @@ impl WaterfallInteraction {
                         web_sys::console::log_1(&"Cursor A placement mode off".into());
                     } else {
                         interaction.cursor_mode.set(CursorMode::PlacingA);
+                        interaction.noise_floor_mode.set(false);
                         web_sys::console::log_1(&"Cursor A placement mode on - click to place".into());
                     }
                 }
@@ -273,18 +331,44 @@ impl WaterfallInteraction {
                         web_sys::console::log_1(&"Cursor B placement mode off".into());
                     } else {
                         interaction.cursor_mode.set(CursorMode::PlacingB);
+                        interaction.noise_floor_mode.set(false);
                         web_sys::console::log_1(&"Cursor B placement mode on - click to place".into());
                     }
                 }
                 "c" | "C" => {
-                    // Clear cursors
+                    // Clear cursors and noise floor
                     let waterfall = interaction.waterfall.borrow();
                     waterfall.get_cursor_manager().clear_cursors();
                     interaction.cursor_mode.set(CursorMode::None);
-                    web_sys::console::log_1(&"Cursors cleared".into());
+                    interaction.noise_floor_mode.set(false);
+                    interaction.snr_meter.set_noise_floor_cursor(None);
+                    web_sys::console::log_1(&"Cursors and noise floor cleared".into());
+                }
+                "n" | "N" => {
+                    // Toggle noise floor placement mode
+                    let current = interaction.noise_floor_mode.get();
+                    if current {
+                        interaction.noise_floor_mode.set(false);
+                        web_sys::console::log_1(&"Noise floor mode off".into());
+                    } else {
+                        interaction.noise_floor_mode.set(true);
+                        interaction.cursor_mode.set(CursorMode::None);
+                        web_sys::console::log_1(&"Noise floor mode on - click to set level".into());
+                    }
+                }
+                "r" | "R" => {
+                    // Reset peaks
+                    interaction.snr_meter.reset_peaks();
+                    web_sys::console::log_1(&"Peak values reset".into());
+                }
+                "m" | "M" => {
+                    // Toggle SNR meter visibility
+                    let enabled = interaction.snr_meter.is_enabled();
+                    interaction.snr_meter.set_enabled(!enabled);
+                    web_sys::console::log_1(&format!("SNR meter {}", if !enabled { "enabled" } else { "disabled" }).into());
                 }
                 "s" | "S" => {
-                    // Calculate and log SNR
+                    // Calculate and log SNR (legacy - now also shown in overlay)
                     let waterfall = interaction.waterfall.borrow();
                     if let Some(snr) = waterfall.calculate_snr() {
                         web_sys::console::log_1(&format!("{}", snr.format()).into());
@@ -313,22 +397,24 @@ impl WaterfallInteraction {
                     .map(|drag| drag.series_id != series_id)
                     .unwrap_or(true);
                 if new_drag {
-                    let object = if !waterfall.is_channel_visible() {
-                        DragObject::Waterfall
-                    } else {
-                        // x0 uses client coordinates so we need to shift it according
-                        // to the client coordinates for the canvas origin.
-                        let x0 = x0 - self.canvas.get_bounding_client_rect().x().round() as i32;
-                        let freq = waterfall.get_center_frequency();
-                        let f0 = freq + x0 as f32 * units_per_px - 1.0 / waterfall.get_zoom();
+                    // x0 uses client coordinates so we need to shift it according
+                    // to the client coordinates for the canvas origin.
+                    let x0 = x0 - self.canvas.get_bounding_client_rect().x().round() as i32;
+                    let freq = waterfall.get_center_frequency();
+                    let f0 = freq + x0 as f32 * units_per_px - 1.0 / waterfall.get_zoom();
+
+                    // Check DDC channel interactions (drag moves the channel)
+                    let object = if waterfall.is_channel_visible() {
                         let chan_freq = waterfall.get_channel_frequency_uniform();
                         let chan_width = waterfall.get_channel_width_uniform();
-                        let inside_channel = (f0 - chan_freq).abs() <= chan_width;
-                        if inside_channel {
+
+                        if (f0 - chan_freq).abs() <= chan_width {
                             DragObject::Channel
                         } else {
                             DragObject::Waterfall
                         }
+                    } else {
+                        DragObject::Waterfall
                     };
                     self.drag_series.set(Some(Drag { series_id, object }));
                 }
@@ -396,6 +482,50 @@ impl WaterfallInteraction {
         Ok(())
     }
 
+    /// Places the noise floor cursor at the clicked Y position.
+    fn place_noise_floor(&self, event: &PointerEvent) {
+        let y = event.client_y();
+        let rect = self.canvas.get_bounding_client_rect();
+        let canvas_y = y - rect.y().round() as i32;
+        let canvas_height = rect.height() as i32;
+
+        // Convert to normalized Y coordinate [-1, 1]
+        // Note: canvas Y is inverted (0 at top, height at bottom)
+        let y_normalized = 1.0 - 2.0 * (canvas_y as f32 / canvas_height as f32);
+
+        self.snr_meter.set_noise_floor_cursor(Some(y_normalized));
+        web_sys::console::log_1(&format!("Noise floor set at Y={:.2}", y_normalized).into());
+    }
+
+    /// Updates the SNR meter with current spectrum data using the visible DDC bar.
+    pub fn update_snr_meter(&self) {
+        let waterfall = self.waterfall.borrow();
+
+        if !self.snr_meter.is_enabled() {
+            return;
+        }
+
+        if !waterfall.is_channel_visible() {
+            return;
+        }
+
+        let ddc_freq = waterfall.get_channel_frequency_uniform();
+        let ddc_width = waterfall.get_channel_width_uniform();
+        let (center_freq_hz, samp_rate) = waterfall.get_freq_samprate();
+        let spectrum = waterfall.get_latest_spectrum();
+        let (waterfall_min, waterfall_max) = waterfall.get_waterfall_minmax();
+
+        self.snr_meter.update_from_ddc(
+            spectrum,
+            ddc_freq,
+            ddc_width,
+            samp_rate,
+            center_freq_hz,
+            waterfall_min,
+            waterfall_max,
+        );
+    }
+
     fn update_hover_cursor(&self, event: &PointerEvent) {
         let x = event.client_x() - self.canvas.get_bounding_client_rect().x().round() as i32;
 
@@ -418,11 +548,38 @@ impl WaterfallInteraction {
             );
             waterfall.get_cursor_manager().set_hover_cursor(Some(cursor_pos));
 
+            // Calculate power level at cursor position from spectrum
+            let spectrum = waterfall.get_latest_spectrum();
+            let freq_normalized = cursor_pos.freq_normalized;
+            let bin_index = ((freq_normalized + 1.0) * 0.5 * spectrum.len() as f32) as usize;
+            let bin_index = bin_index.min(spectrum.len().saturating_sub(1));
+            let power_db = if !spectrum.is_empty() && spectrum[bin_index] > 0.0 {
+                10.0 * spectrum[bin_index].log10()
+            } else {
+                -100.0
+            };
+
+            // Update SNR meter hover display
+            self.snr_meter.update_hover_display(cursor_pos.frequency_hz, power_db);
+
+            // Check for DDC bar cursor (move cursor when hovering over bar)
+            if waterfall.is_channel_visible() {
+                let chan_freq = waterfall.get_channel_frequency_uniform();
+                let chan_width = waterfall.get_channel_width_uniform();
+
+                if (freq_normalized - chan_freq).abs() <= chan_width {
+                    let _ = self.canvas.style().set_property("cursor", "move");
+                } else {
+                    let _ = self.canvas.style().set_property("cursor", "crosshair");
+                }
+            }
+
             // Update the waterfall's cursor uniforms
             drop(waterfall);
             self.waterfall.borrow_mut().update_cursors();
         } else {
             waterfall.get_cursor_manager().set_hover_cursor(None);
+            self.snr_meter.clear_hover_display();
             drop(waterfall);
             self.waterfall.borrow_mut().update_cursors();
         }
